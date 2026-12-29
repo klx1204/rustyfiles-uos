@@ -1,0 +1,160 @@
+--- a/crates/rf-app/src/ops.rs	2026-12-29 10:03:49.878847644 +0800
++++ b/crates/rf-app/src/ops.rs	2026-12-29 16:16:29.022181307 +0800
+@@ -25,6 +25,74 @@
+ #[cfg(windows)]
+ use crate::hyperdrive::transfer::edit::{self, Edit};
+ 
++#[cfg(target_os = "linux")]
++fn linux_clipboard_files(
++    cx: &App,
++) -> Option<Option<(Vec<PathBuf>, rf_win::fileops::Transfer)>> {
++    let item = cx.read_from_clipboard()?;
++    let mut paths = Vec::new();
++    let mut cut = false;
++    for entry in item.entries() {
++        match entry {
++            gpui::ClipboardEntry::ExternalPaths(p) => paths = p.0.iter().cloned().collect(),
++            gpui::ClipboardEntry::String(string) => {
++                if string.metadata.as_deref() == Some("cut") {
++                    cut = true;
++                } else if string.metadata.as_deref() == Some("copy") {
++                    cut = false;
++                }
++            }
++            _ => {}
++        }
++    }
++    Some(if paths.is_empty() {
++        None
++    } else {
++        Some((
++            paths,
++            if cut {
++                rf_win::fileops::Transfer::Move
++            } else {
++                rf_win::fileops::Transfer::Copy
++            },
++        ))
++    })
++}
++
++#[cfg(target_os = "linux")]
++pub(crate) fn publish_linux_file_clipboard(
++    cx: &mut App,
++    paths: &[PathBuf],
++    kind: rf_win::fileops::Transfer,
++) {
++    if paths.is_empty() {
++        return;
++    }
++    let text = paths
++        .iter()
++        .map(|path| path.to_string_lossy())
++        .collect::<Vec<_>>()
++        .join("\n");
++    cx.write_to_clipboard(gpui::ClipboardItem {
++        entries: vec![
++            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
++                paths.iter().cloned().collect(),
++            )),
++            gpui::ClipboardEntry::String(gpui::ClipboardString {
++                text,
++                metadata: Some(
++                    if kind == rf_win::fileops::Transfer::Move {
++                        "cut"
++                    } else {
++                        "copy"
++                    }
++                    .to_owned(),
++                ),
++            }),
++        ],
++    });
++}
++
+ #[cfg(windows)]
+ fn cloud_edit(
+     view: WeakEntity<FolderView>, (generation, folder): (u64, rf_core::hyperdrive::CloudPath), edit: Edit, cx: &mut App,
+@@ -717,6 +785,8 @@
+         }
+         // a cut is drawn faded until it is pasted or the clipboard changes (issue 201); a copy ends an earlier cut's marks
+         crate::cut_marks::cutting((kind == Transfer::Move).then_some(paths.as_slice()));
++        #[cfg(target_os = "linux")]
++        publish_linux_file_clipboard(cx, &paths, kind);
+         cx.notify();
+         // OpenClipboard can wait on other apps: never on the UI thread.
+         rf_win::sta::run_clipboard(move |owner| match rf_win::clipboard::set_files(owner, &paths, kind) {
+@@ -1038,16 +1108,36 @@
+ 
+     fn paste_now(&mut self, dir: PathBuf, origin: AnyWindowHandle, cx: &mut Context<Self>) {
+         // GetClipboardData can block on a slow source app (delayed rendering).
++        #[cfg(target_os = "linux")]
++        let linux_files = linux_clipboard_files(cx);
++        #[cfg(target_os = "linux")]
++        let skip_internal = linux_files.is_some();
++        #[cfg(not(target_os = "linux"))]
++        let skip_internal = false;
+         let (tx, rx) = oneshot::channel();
+         let server = rf_win::ftp::is_remote(&dir);
+         rf_win::sta::run_clipboard(move |owner| {
+             let private = if server { None } else { cloud_paste() };
+-            let _ = tx.send(private.or_else(|| rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten()));
++            let local = if skip_internal {
++                None
++            } else {
++                rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten()
++            };
++            let _ = tx.send(private.or(local));
+         });
+         if rf_core::hyperdrive::is_cloud(&dir) {
+             // No shell, text, image or virtual-file fallback for a cloud destination.
++            #[cfg(target_os = "linux")]
++            let linux_files = linux_files.clone();
+             cx.spawn(async move |_, cx| {
+-                if let Ok(Some((paths, kind))) = rx.await {
++                #[cfg(target_os = "linux")]
++                let clip = match &linux_files {
++                    Some(files) => files.clone(),
++                    None => rx.await.ok().flatten(),
++                };
++                #[cfg(not(target_os = "linux"))]
++                let clip = rx.await.ok().flatten();
++                if let Some((paths, kind)) = clip {
+                     let cut = paths.clone();
+                     cx.update(|cx| crate::status_center::transfer_paste(cx, origin, kind, paths, dir, move |arrived, _| {
+                         if !arrived.is_empty() && !cut.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) {
+@@ -1061,8 +1151,17 @@
+         if rf_win::ftp::is_remote(&dir) {
+             // FTP or SFTP: upload the clipboard files, folders with all they hold (the panes there are read again when it is over)
+             let url = dir.to_string_lossy().into_owned();
++            #[cfg(target_os = "linux")]
++            let linux_files = linux_files.clone();
+             cx.spawn(async move |this, cx| {
+-                if let Ok(Some((paths, kind))) = rx.await {
++                #[cfg(target_os = "linux")]
++                let clip = match &linux_files {
++                    Some(files) => files.clone(),
++                    None => rx.await.ok().flatten(),
++                };
++                #[cfg(not(target_os = "linux"))]
++                let clip = rx.await.ok().flatten();
++                if let Some((paths, kind)) = clip {
+                     // items cut on this same SFTP server: moved there by a rename on the server, nothing goes down and back up
+                     if let Some(urls) = crate::shell_view::take_server_cut(&paths, &url) {
+                         move_on_server(urls, paths, url, this, cx).await;
+@@ -1077,7 +1176,15 @@
+             .detach();
+             return;
+         }
++        #[cfg(target_os = "linux")]
++        let linux_files = linux_files;
+         cx.spawn(async move |this, cx| {
++            #[cfg(target_os = "linux")]
++            let clip = match &linux_files {
++                Some(files) => files.clone(),
++                None => rx.await.ok().flatten(),
++            };
++            #[cfg(not(target_os = "linux"))]
+             let clip = rx.await.ok().flatten();
+             // No files with paths: files that live only in the program that copied them (a remote desktop session, a tool that
+             // carries the clipboard between PCs) are pasted from that program's own data (`rf_win::vfiles`).
