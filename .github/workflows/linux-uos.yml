@@ -31,7 +31,7 @@ jobs:
           EOF
           apt-get -o Acquire::Check-Valid-Until=false update
           apt-get install -y --no-install-recommends \
-            build-essential pkg-config git curl ca-certificates xz-utils file \
+            build-essential pkg-config git curl ca-certificates xz-utils file patch \
             libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libfreetype6-dev libfontconfig1-dev
 
@@ -47,9 +47,21 @@ jobs:
             | sh -s -- -y --profile minimal --default-toolchain 1.100.0
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      - name: Patch wgpu-hal EGL config for Mesa Wayland and Mali
+        run: |
+          curl -sSL https://static.crates.io/crates/wgpu-hal/wgpu-hal-31.0.1.crate -o /tmp/wgpu-hal.crate
+          mkdir -p vendor
+          tar xzf /tmp/wgpu-hal.crate -C vendor
+          curl -sSL "https://raw.githubusercontent.com/${{ github.repository }}/main/.uos/wgpu-hal-egl-presentable.patch" \
+            | patch -p1 -d vendor/wgpu-hal-31.0.1
+          # Put the local patched crate in place of the crates.io one.
+          sed -i '/^\[patch.crates-io\]/a wgpu-hal = { path = "vendor/wgpu-hal-31.0.1" }' Cargo.toml
+
       - name: Build deb
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
+          # Without --locked this refreshes Cargo.lock for the local wgpu-hal patch.
+          cargo build --release -p rf-app --bin rustyfiles
           ./packaging/linux/build-deb.sh
 
           # UOS 20 is Debian 10 era: the package names are libgcc1 and there is
