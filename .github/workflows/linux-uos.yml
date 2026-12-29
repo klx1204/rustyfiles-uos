@@ -47,7 +47,7 @@ jobs:
             | sh -s -- -y --profile minimal --default-toolchain 1.100.0
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Patch wgpu-hal EGL and rf-gpui limits for Mali / Mesa GL
+      - name: Patch wgpu-hal EGL (Wayland/X11) and rf-gpui limits
         run: |
           curl -sSL https://static.crates.io/crates/wgpu-hal/wgpu-hal-31.0.1.crate -o /tmp/wgpu-hal.crate
           mkdir -p vendor
@@ -57,7 +57,7 @@ jobs:
           # Put the local patched crate in place of the crates.io one.
           sed -i '/^\[patch.crates-io\]/a wgpu-hal = { path = "vendor/wgpu-hal-31.0.1" }' Cargo.toml
           # Same GPUI rev with old-GL compute limits clamped (fork branch uos).
-          sed -i 's|https://github.com/gelenmedya/rf-gpui", rev = "99997d0a547bdcf5295c26cd5b29f4f0e21166e0"|https://github.com/klx1204/rf-gpui", rev = "38e74fce63f702d54b4da16ec07154c3e4a6fe88"|g' Cargo.toml
+          sed -i 's|https://github.com/gelenmedya/rf-gpui", rev = "99997d0a547bdcf5295c26cd5b29f4f0e21166e0"|https://github.com/klx1204/rf-gpui", rev = "9792a18aaf9e3afadfa16d65ad11594c44abdaf9"|g' Cargo.toml
 
       - name: Build deb
         run: |
@@ -66,11 +66,38 @@ jobs:
           cargo build --release -p rf-app --bin rustyfiles
           ./packaging/linux/build-deb.sh
 
-          # UOS 20 is Debian 10 era: the package names are libgcc1 and there is
-          # no separate libmd0. Fix the control file and rebuild the package.
           STAGE="$(ls -d target/linux-deb/rustyfiles_*_arm64 | head -n1)"
           DEB="$(ls target/linux-deb/rustyfiles_*_arm64.deb | head -n1)"
-          sed -i 's/\blibgcc-s1\b/libgcc1/g; s/\blibmd0, //g' "$STAGE/DEBIAN/control"
+
+          # UOS 20 Deepin Wayland reports output scale 1 while the desktop scales
+          # Qt/X11 apps via QT_SCREEN_SCALE_FACTORS and Xft.dpi. Run through
+          # Xwayland so GPUI's X11 DPI scaling handles 1.75x (and XInput2 wheel),
+          # shipping the glvnd EGL/GLES libs because mali-dep replaces the system
+          # EGL symlinks with libmali (which has no X11 EGL platform).
+          mkdir -p "$STAGE/usr/lib/rustyfiles/egl"
+          mv "$STAGE/usr/bin/rustyfiles" "$STAGE/usr/lib/rustyfiles/rustyfiles"
+          cat > "$STAGE/usr/bin/rustyfiles" <<'WRAPPER'
+          #!/bin/sh
+          if [ "${XDG_CURRENT_DESKTOP:-}" = "Deepin" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
+            unset WAYLAND_DISPLAY
+          fi
+          export LD_LIBRARY_PATH="/usr/lib/rustyfiles/egl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LIBGL_ALWAYS_SOFTWARE=1
+          exec /usr/lib/rustyfiles/rustyfiles "$@"
+          WRAPPER
+          chmod 755 "$STAGE/usr/bin/rustyfiles"
+
+          mkdir -p /tmp/glvnd/x
+          cd /tmp/glvnd
+          apt-get download libegl1 libgles2
+          for f in *.deb; do dpkg-deb -x "$f" /tmp/glvnd/x; done
+          cp -L /tmp/glvnd/x/usr/lib/aarch64-linux-gnu/libEGL.so.1 "$STAGE/usr/lib/rustyfiles/egl/libEGL.so.1"
+          cp -L /tmp/glvnd/x/usr/lib/aarch64-linux-gnu/libGLESv2.so.2 "$STAGE/usr/lib/rustyfiles/egl/libGLESv2.so.2"
+          cd "$GITHUB_WORKSPACE"
+
+          # UOS 20 is Debian 10 era: the package names are libgcc1 and there is
+          # no separate libmd0. Fix the control file and rebuild the package.
+          sed -i 's/\blibgcc-s1\b/libgcc1/g; s/\blibmd0, //g; s/libegl1, /libegl1, libegl-mesa0, libgl1-mesa-dri, /' "$STAGE/DEBIAN/control"
           dpkg-deb --root-owner-group --build "$STAGE" "$DEB"
 
           VER="$(dpkg-deb -f "$DEB" Version)"
