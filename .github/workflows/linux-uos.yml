@@ -1,0 +1,87 @@
+name: UOS 20 arm64 deb
+
+# Builds the upstream Linux app against glibc 2.28 (Debian 10 buster, what UOS 20
+# is based on) so the .deb runs on this machine, not only on newer distros.
+# The source is always taken straight from upstream, so nothing has to be kept
+# in sync with upstream by hand: pick a ref (main, a tag, a commit) and run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream ref to build (branch, tag or commit)'
+        required: true
+        default: 'main'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Native arm64 runner; the build itself runs inside Debian 10 (glibc 2.28).
+    runs-on: ubuntu-24.04-arm
+    container: debian:10
+    timeout-minutes: 120
+    steps:
+      - name: Tools and headers (Debian 10 buster is archived)
+        run: |
+          cat > /etc/apt/sources.list <<'EOF'
+          deb [trusted=yes] http://archive.debian.org/debian buster main
+          deb [trusted=yes] http://archive.debian.org/debian-security buster/updates main
+          EOF
+          apt-get -o Acquire::Check-Valid-Until=false update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config git curl ca-certificates xz-utils file \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfreetype6-dev libfontconfig1-dev
+
+      - name: Checkout upstream
+        uses: actions/checkout@v4
+        with:
+          repository: gelenmedya/rustyfiles
+          ref: ${{ inputs.ref }}
+
+      - name: Rust 1.100.0
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain 1.100.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build deb
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./packaging/linux/build-deb.sh
+
+          # UOS 20 is Debian 10 era: the package names are libgcc1 and there is
+          # no separate libmd0. Fix the control file and rebuild the package.
+          STAGE="$(ls -d target/linux-deb/rustyfiles_*_arm64 | head -n1)"
+          DEB="$(ls target/linux-deb/rustyfiles_*_arm64.deb | head -n1)"
+          sed -i 's/\blibgcc-s1\b/libgcc1/g; s/\blibmd0, //g' "$STAGE/DEBIAN/control"
+          dpkg-deb --root-owner-group --build "$STAGE" "$DEB"
+
+          VER="$(dpkg-deb -f "$DEB" Version)"
+          TAGVER="$(echo "$VER" | tr '~' '-')"
+          echo "DEB=$DEB" >> "$GITHUB_ENV"
+          echo "DEBVER=$VER" >> "$GITHUB_ENV"
+          echo "TAGVER=$TAGVER" >> "$GITHUB_ENV"
+          dpkg-deb -f "$DEB" Package Version Architecture Depends
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-uos-arm64-${{ env.DEBVER }}
+          path: ${{ env.DEB }}
+          if-no-files-found: error
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: uos-${{ env.TAGVER }}
+          name: rustyfiles ${{ env.DEBVER }} (UOS 20 arm64)
+          body: |
+            rustyfiles ${{ env.DEBVER }} built from upstream ref `${{ inputs.ref }}`
+            inside Debian 10 (glibc 2.28) for UOS 20 arm64.
+
+            Install with: sudo dpkg -i rustyfiles_${{ env.DEBVER }}_arm64.deb
+          files: ${{ env.DEB }}
+          fail_on_unmatched_files: true
