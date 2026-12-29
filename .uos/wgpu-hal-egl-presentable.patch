@@ -1,6 +1,6 @@
 --- a/src/gles/egl.rs	2006-07-24 09:21:28.000000000 +0800
-+++ b/src/gles/egl.rs	2026-12-29 11:07:55.238847057 +0800
-@@ -59,6 +59,12 @@
++++ b/src/gles/egl.rs	2026-12-29 14:06:27.922182497 +0800
+@@ -59,6 +59,33 @@
      n_rects: ffi::c_int,
  ) -> ffi::c_uint;
  
@@ -10,10 +10,31 @@
 +    attrib_list: *const khronos_egl::Attrib,
 +) -> *mut ffi::c_void;
 +
++#[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
++fn open_x11_display() -> Option<*mut ffi::c_void> {
++    use std::sync::OnceLock;
++    static DISPLAY: OnceLock<Option<usize>> = OnceLock::new();
++    *DISPLAY.get_or_init(|| {
++        let library = unsafe { libloading::Library::new("libX11.so.6") }.ok()?;
++        let open: libloading::Symbol<
++            unsafe extern "C" fn(*const ffi::c_char) -> *mut ffi::c_void,
++        > = unsafe { library.get(b"XOpenDisplay\0") }.ok()?;
++        let display = unsafe { open(ptr::null()) };
++        if display.is_null() {
++            None
++        } else {
++            // Keep Xlib loaded and the display open for the life of the process.
++            core::mem::forget(library);
++            Some(display as usize)
++        }
++    })
++    .map(|display| display as *mut ffi::c_void)
++}
++
  unsafe extern "system" fn egl_debug_proc(
      error: khronos_egl::Enum,
      command_raw: *const ffi::c_char,
-@@ -160,11 +166,13 @@
+@@ -160,11 +187,13 @@
                      log::info!("EGL says it can present to the window but not natively",);
                  }
                  // Android emulator can't natively present either.
@@ -28,7 +49,7 @@
                      };
                  return Ok((config, tier_max >= tier_threshold));
              }
-@@ -177,6 +185,22 @@
+@@ -177,6 +206,22 @@
          }
      }
  
@@ -51,13 +72,10 @@
      // TODO: include diagnostic details that are currently logged
      Err(crate::InstanceError::new(String::from(
          "unable to find an acceptable EGL framebuffer configuration",
-@@ -792,6 +816,19 @@
+@@ -792,6 +837,16 @@
          #[cfg(Emscripten)]
          let egl1_5: Option<&Arc<EglInstance>> = Some(&egl);
  
-+        // EGL 1.4 drivers (Mali's libmali) can still expose platform displays through
-+        // EGL_EXT_platform_base. Without this the Wayland platform is missed and the
-+        // window surface cannot be created.
 +        #[cfg(not(Emscripten))]
 +        let get_platform_display_ext: Option<EglGetPlatformDisplayExtFun> =
 +            if egl1_5.is_none() && client_ext_str.contains("EGL_EXT_platform_base") {
@@ -71,7 +89,7 @@
          let (display, wsi_kind) = match (desc.display.map(|d| d.as_raw()), egl1_5) {
              (Some(Rdh::Windows(_)) | None, Some(egl))
                  if cfg!(windows)
-@@ -833,6 +870,28 @@
+@@ -833,6 +888,28 @@
                  .map_err(instance_err("failed to get Wayland display"))?;
                  (display, WindowKind::Wayland)
              }
@@ -100,3 +118,29 @@
              (Some(Rdh::Xlib(xlib_display_handle)), Some(egl))
                  if client_ext_str.contains("EGL_EXT_platform_x11") =>
              {
+@@ -894,6 +971,25 @@
+                 .map_err(instance_err("failed to get XCB display"))?;
+                 (display, WindowKind::X11)
+             }
++            #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
++            (Some(Rdh::Xcb(_)), Some(egl))
++                if client_ext_str.contains("EGL_EXT_platform_x11") =>
++            {
++                log::debug!("Using X11 platform for XCB window");
++                let display_attributes = [khronos_egl::ATTRIB_NONE];
++                let xlib_display = open_x11_display().ok_or_else(|| {
++                    crate::InstanceError::new("failed to open X11 display for EGL".into())
++                })?;
++                let display = unsafe {
++                    egl.get_platform_display(
++                        EGL_PLATFORM_X11_KHR,
++                        xlib_display,
++                        &display_attributes,
++                    )
++                }
++                .map_err(instance_err("failed to get X11 display"))?;
++                (display, WindowKind::X11)
++            }
+             x if client_ext_str.contains("EGL_MESA_platform_surfaceless") => {
+                 log::debug!(
+                     "No (or unknown) windowing system ({x:?}) present. Using surfaceless platform"
