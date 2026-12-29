@@ -68,15 +68,17 @@ jobs:
 
           STAGE="$(ls -d target/linux-deb/rustyfiles_*_arm64 | head -n1)"
           DEB="$(ls target/linux-deb/rustyfiles_*_arm64.deb | head -n1)"
+          STAGE_ABS="$PWD/$STAGE"
+          DEB_ABS="$PWD/$DEB"
 
           # UOS 20 Deepin Wayland reports output scale 1 while the desktop scales
           # Qt/X11 apps via QT_SCREEN_SCALE_FACTORS and Xft.dpi. Run through
           # Xwayland so GPUI's X11 DPI scaling handles 1.75x (and XInput2 wheel),
           # shipping the glvnd EGL/GLES libs because mali-dep replaces the system
           # EGL symlinks with libmali (which has no X11 EGL platform).
-          mkdir -p "$STAGE/usr/lib/rustyfiles/egl"
-          mv "$STAGE/usr/bin/rustyfiles" "$STAGE/usr/lib/rustyfiles/rustyfiles"
-          cat > "$STAGE/usr/bin/rustyfiles" <<'WRAPPER'
+          mkdir -p "$STAGE_ABS/usr/lib/rustyfiles/egl"
+          mv "$STAGE_ABS/usr/bin/rustyfiles" "$STAGE_ABS/usr/lib/rustyfiles/rustyfiles"
+          cat > "$STAGE_ABS/usr/bin/rustyfiles" <<'WRAPPER'
           #!/bin/sh
           if [ "${XDG_CURRENT_DESKTOP:-}" = "Deepin" ] && [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ]; then
             unset WAYLAND_DISPLAY
@@ -85,20 +87,20 @@ jobs:
           export LIBGL_ALWAYS_SOFTWARE=1
           exec /usr/lib/rustyfiles/rustyfiles "$@"
           WRAPPER
-          chmod 755 "$STAGE/usr/bin/rustyfiles"
+          chmod 755 "$STAGE_ABS/usr/bin/rustyfiles"
 
           mkdir -p /tmp/glvnd/x
           cd /tmp/glvnd
           apt-get download libegl1 libgles2
           for f in *.deb; do dpkg-deb -x "$f" /tmp/glvnd/x; done
-          cp -L /tmp/glvnd/x/usr/lib/aarch64-linux-gnu/libEGL.so.1 "$STAGE/usr/lib/rustyfiles/egl/libEGL.so.1"
-          cp -L /tmp/glvnd/x/usr/lib/aarch64-linux-gnu/libGLESv2.so.2 "$STAGE/usr/lib/rustyfiles/egl/libGLESv2.so.2"
+          cp -L /tmp/glvnd/x/usr/lib/aarch64-linux-gnu/libEGL.so.1 "$STAGE_ABS/usr/lib/rustyfiles/egl/libEGL.so.1"
+          cp -L /tmp/glvnd/x/usr/lib/aarch64-linux-gnu/libGLESv2.so.2 "$STAGE_ABS/usr/lib/rustyfiles/egl/libGLESv2.so.2"
           cd "$GITHUB_WORKSPACE"
 
           # UOS 20 is Debian 10 era: the package names are libgcc1 and there is
           # no separate libmd0. Fix the control file and rebuild the package.
-          sed -i 's/\blibgcc-s1\b/libgcc1/g; s/\blibmd0, //g; s/libegl1, /libegl1, libegl-mesa0, libgl1-mesa-dri, /' "$STAGE/DEBIAN/control"
-          dpkg-deb --root-owner-group --build "$STAGE" "$DEB"
+          sed -i 's/\blibgcc-s1\b/libgcc1/g; s/\blibmd0, //g; s/libegl1, /libegl1, libegl-mesa0, libgl1-mesa-dri, /' "$STAGE_ABS/DEBIAN/control"
+          dpkg-deb --root-owner-group --build "$STAGE_ABS" "$DEB_ABS"
 
           VER="$(dpkg-deb -f "$DEB" Version)"
           TAGVER="$(echo "$VER" | tr '~' '-')"
