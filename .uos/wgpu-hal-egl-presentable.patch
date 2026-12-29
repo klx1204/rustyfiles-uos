@@ -1,6 +1,19 @@
 --- a/src/gles/egl.rs	2006-07-24 09:21:28.000000000 +0800
-+++ b/src/gles/egl.rs	2026-12-29 10:46:24.682847254 +0800
-@@ -160,11 +160,13 @@
++++ b/src/gles/egl.rs	2026-12-29 11:07:55.238847057 +0800
+@@ -59,6 +59,12 @@
+     n_rects: ffi::c_int,
+ ) -> ffi::c_uint;
+ 
++type EglGetPlatformDisplayExtFun = unsafe extern "system" fn(
++    platform: khronos_egl::Enum,
++    native_display: *mut ffi::c_void,
++    attrib_list: *const khronos_egl::Attrib,
++) -> *mut ffi::c_void;
++
+ unsafe extern "system" fn egl_debug_proc(
+     error: khronos_egl::Enum,
+     command_raw: *const ffi::c_char,
+@@ -160,11 +166,13 @@
                      log::info!("EGL says it can present to the window but not natively",);
                  }
                  // Android emulator can't natively present either.
@@ -15,7 +28,7 @@
                      };
                  return Ok((config, tier_max >= tier_threshold));
              }
-@@ -177,6 +179,22 @@
+@@ -177,6 +185,22 @@
          }
      }
  
@@ -38,3 +51,52 @@
      // TODO: include diagnostic details that are currently logged
      Err(crate::InstanceError::new(String::from(
          "unable to find an acceptable EGL framebuffer configuration",
+@@ -792,6 +816,19 @@
+         #[cfg(Emscripten)]
+         let egl1_5: Option<&Arc<EglInstance>> = Some(&egl);
+ 
++        // EGL 1.4 drivers (Mali's libmali) can still expose platform displays through
++        // EGL_EXT_platform_base. Without this the Wayland platform is missed and the
++        // window surface cannot be created.
++        #[cfg(not(Emscripten))]
++        let get_platform_display_ext: Option<EglGetPlatformDisplayExtFun> =
++            if egl1_5.is_none() && client_ext_str.contains("EGL_EXT_platform_base") {
++                egl.get_proc_address("eglGetPlatformDisplayEXT").map(|address| unsafe {
++                    core::mem::transmute::<extern "system" fn(), EglGetPlatformDisplayExtFun>(address)
++                })
++            } else {
++                None
++            };
++
+         let (display, wsi_kind) = match (desc.display.map(|d| d.as_raw()), egl1_5) {
+             (Some(Rdh::Windows(_)) | None, Some(egl))
+                 if cfg!(windows)
+@@ -833,6 +870,28 @@
+                 .map_err(instance_err("failed to get Wayland display"))?;
+                 (display, WindowKind::Wayland)
+             }
++            #[cfg(not(Emscripten))]
++            (Some(Rdh::Wayland(wayland_display_handle)), None)
++                if get_platform_display_ext.is_some()
++                    && client_ext_str.contains("EGL_EXT_platform_wayland") =>
++            {
++                log::debug!("Using Wayland platform through EGL_EXT_platform_base");
++                let display_attributes = [khronos_egl::ATTRIB_NONE];
++                let raw = unsafe {
++                    (get_platform_display_ext.unwrap())(
++                        EGL_PLATFORM_WAYLAND_KHR,
++                        wayland_display_handle.display.as_ptr(),
++                        display_attributes.as_ptr(),
++                    )
++                };
++                if raw.is_null() {
++                    return Err(crate::InstanceError::new(
++                        "failed to get Wayland display".into(),
++                    ));
++                }
++                let display = unsafe { khronos_egl::Display::from_ptr(raw) };
++                (display, WindowKind::Wayland)
++            }
+             (Some(Rdh::Xlib(xlib_display_handle)), Some(egl))
+                 if client_ext_str.contains("EGL_EXT_platform_x11") =>
+             {
