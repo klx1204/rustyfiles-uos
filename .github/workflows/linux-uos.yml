@@ -47,7 +47,7 @@ jobs:
             | sh -s -- -y --profile minimal --default-toolchain 1.100.0
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Patch wgpu-hal EGL config for Mesa Wayland and Mali
+      - name: Patch wgpu-hal EGL and rf-gpui limits for Mali / Mesa GL
         run: |
           curl -sSL https://static.crates.io/crates/wgpu-hal/wgpu-hal-31.0.1.crate -o /tmp/wgpu-hal.crate
           mkdir -p vendor
@@ -56,6 +56,8 @@ jobs:
             | patch -p1 -d vendor/wgpu-hal-31.0.1
           # Put the local patched crate in place of the crates.io one.
           sed -i '/^\[patch.crates-io\]/a wgpu-hal = { path = "vendor/wgpu-hal-31.0.1" }' Cargo.toml
+          # Same GPUI rev with old-GL compute limits clamped (fork branch uos).
+          sed -i 's|https://github.com/gelenmedya/rf-gpui", rev = "99997d0a547bdcf5295c26cd5b29f4f0e21166e0"|https://github.com/klx1204/rf-gpui", rev = "6abf91bd418253e5fcfb0595a98eab50cf22cfa9"|g' Cargo.toml
 
       - name: Build deb
         run: |
