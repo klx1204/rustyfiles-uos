@@ -57,7 +57,7 @@ jobs:
           # Put the local patched crate in place of the crates.io one.
           sed -i '/^\[patch.crates-io\]/a wgpu-hal = { path = "vendor/wgpu-hal-31.0.1" }' Cargo.toml
           # Same GPUI rev with old-GL compute limits clamped (fork branch uos).
-          sed -i 's|https://github.com/gelenmedya/rf-gpui", rev = "99997d0a547bdcf5295c26cd5b29f4f0e21166e0"|https://github.com/klx1204/rf-gpui", rev = "56ad8b36a00736dcad28779bf90f37e09bf3f941"|g' Cargo.toml
+          sed -i 's|https://github.com/gelenmedya/rf-gpui", rev = "99997d0a547bdcf5295c26cd5b29f4f0e21166e0"|https://github.com/klx1204/rf-gpui", rev = "0fc50fc9521d62b85707d54134c723356995b326"|g' Cargo.toml
 
       - name: Build deb
         run: |
