@@ -1,0 +1,40 @@
+--- a/src/gles/egl.rs	2006-07-24 09:21:28.000000000 +0800
++++ b/src/gles/egl.rs	2026-12-29 10:46:24.682847254 +0800
+@@ -160,11 +160,13 @@
+                     log::info!("EGL says it can present to the window but not natively",);
+                 }
+                 // Android emulator can't natively present either.
++                // A window config that presents but is not NATIVE_RENDERABLE is enough on
++                // Linux desktop too (Mali's libmali EGL reports false): accept it.
+                 let tier_threshold =
+                     if cfg!(target_os = "android") || cfg!(windows) || cfg!(target_env = "ohos") {
+                         1
+                     } else {
+-                        2
++                        1
+                     };
+                 return Ok((config, tier_max >= tier_threshold));
+             }
+@@ -177,6 +179,22 @@
+         }
+     }
+ 
++    // Mesa's Wayland EGL has no config that is both a pbuffer and a window config
++    // (wgpu issue 11459): take a window-only config so the window can still open.
++    let mut window_only = vec![
++        khronos_egl::SURFACE_TYPE,
++        khronos_egl::WINDOW_BIT,
++        khronos_egl::RENDERABLE_TYPE,
++        khronos_egl::OPENGL_ES2_BIT,
++    ];
++    if !matches!(srgb_kind, SrgbFrameBufferKind::None) {
++        window_only.extend_from_slice(&[khronos_egl::ALPHA_SIZE, 8]);
++    }
++    window_only.push(khronos_egl::NONE);
++    if let Ok(Some(config)) = egl.choose_first_config(display, &window_only) {
++        return Ok((config, true));
++    }
++
+     // TODO: include diagnostic details that are currently logged
+     Err(crate::InstanceError::new(String::from(
+         "unable to find an acceptable EGL framebuffer configuration",
