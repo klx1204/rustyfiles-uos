@@ -1,0 +1,148 @@
+--- a/src/gles/egl.rs
++++ b/src/gles/egl.rs
+@@ -1129,6 +1129,7 @@
+             presentable: inner.supports_native_window,
+             raw_window_handle: window_handle,
+             swapchain: RwLock::new(None),
++            preserved_wayland: RwLock::new(None),
+             srgb_kind: inner.srgb_kind,
+             swap_buffers_with_damage: inner.swap_buffers_with_damage,
+         })
+@@ -1250,6 +1251,10 @@
+     pub(super) presentable: bool,
+     raw_window_handle: raw_window_handle::RawWindowHandle,
+     swapchain: RwLock<Option<Swapchain>>,
++    // libmali's eglDestroySurface detaches the Wayland buffer (attach(NULL)),
++    // and wgpu-core unconfigures before every configure. Keep the EGL surface
++    // and wl_egl_window alive between those calls and reuse them on reconfigure.
++    preserved_wayland: RwLock<Option<(khronos_egl::Surface, *mut ffi::c_void)>>,
+     srgb_kind: SrgbFrameBufferKind,
+     swap_buffers_with_damage: Option<EglSwapBuffersWithDamageFun>,
+ }
+@@ -1257,6 +1262,45 @@
+ unsafe impl Send for Surface {}
+ unsafe impl Sync for Surface {}
+ 
++impl Drop for Surface {
++    fn drop(&mut self) {
++        let _ = self
++            .egl
++            .instance
++            .make_current(self.egl.display, None, None, None);
++        let preserved = self.preserved_wayland.write().take();
++        if let Some((surface, wl_window)) = preserved {
++            let _ = self.egl.instance.destroy_surface(self.egl.display, surface);
++            #[cfg(unix)]
++            unsafe {
++                wayland_sys::ffi_dispatch!(
++                    wayland_sys::egl::wayland_egl_handle(),
++                    wl_egl_window_destroy,
++                    wl_window.cast(),
++                );
++            }
++            #[cfg(not(unix))]
++            let _ = wl_window;
++        }
++        let swapchain = self.swapchain.write().take();
++        if let Some(sc) = swapchain {
++            let _ = self.egl.instance.destroy_surface(self.egl.display, sc.surface);
++            if let Some(wl_window) = sc.wl_window {
++                #[cfg(unix)]
++                unsafe {
++                    wayland_sys::ffi_dispatch!(
++                        wayland_sys::egl::wayland_egl_handle(),
++                        wl_egl_window_destroy,
++                        wl_window.cast(),
++                    );
++                }
++                #[cfg(not(unix))]
++                let _ = wl_window;
++            }
++        }
++    }
++}
++
+ impl Surface {
+     pub(super) unsafe fn present(
+         &self,
+@@ -1420,6 +1464,26 @@
+                 (sc, wl_window)
+             }
+             None => {
++                #[cfg(unix)]
++                let preserved = self.preserved_wayland.write().take();
++                #[cfg(not(unix))]
++                let preserved: Option<(khronos_egl::Surface, *mut ffi::c_void)> = None;
++
++                if let Some((surface, window)) = preserved {
++                    #[cfg(unix)]
++                    wayland_sys::ffi_dispatch!(
++                        wayland_sys::egl::wayland_egl_handle(),
++                        wl_egl_window_resize,
++                        window.cast(),
++                        config.extent.width as i32,
++                        config.extent.height as i32,
++                        0,
++                        0,
++                    );
++                    #[cfg(not(unix))]
++                    let _ = window;
++                    (surface, Some(window))
++                } else {
+                 #[cfg_attr(not(unix), expect(unused_mut))]
+                 let mut wl_window = None;
+                 let (mut temp_xlib_handle, mut temp_xcb_handle);
+@@ -1552,6 +1616,7 @@
+                         return Err(crate::SurfaceError::Lost);
+                     }
+                 }
++                }
+             }
+         };
+ 
+@@ -1603,17 +1668,35 @@
+ 
+     unsafe fn unconfigure(&self, device: &super::Device) {
+         if let Some((surface, wl_window)) = unsafe { self.unconfigure_impl(device) } {
+-            self.egl
+-                .instance
+-                .destroy_surface(self.egl.display, surface)
+-                .unwrap();
+-            if let Some(_window) = wl_window {
++            if let Some(window) = wl_window {
+                 #[cfg(unix)]
+-                wayland_sys::ffi_dispatch!(
+-                    wayland_sys::egl::wayland_egl_handle(),
+-                    wl_egl_window_destroy,
+-                    _window.cast(),
+-                );
++                {
++                    let mut preserved = self.preserved_wayland.write();
++                    if let Some((old_surface, old_window)) = preserved.replace((surface, window)) {
++                        let _ = self
++                            .egl
++                            .instance
++                            .destroy_surface(self.egl.display, old_surface);
++                        wayland_sys::ffi_dispatch!(
++                            wayland_sys::egl::wayland_egl_handle(),
++                            wl_egl_window_destroy,
++                            old_window.cast(),
++                        );
++                    }
++                }
++                #[cfg(not(unix))]
++                {
++                    let _ = window;
++                    self.egl
++                        .instance
++                        .destroy_surface(self.egl.display, surface)
++                        .unwrap();
++                }
++            } else {
++                self.egl
++                    .instance
++                    .destroy_surface(self.egl.display, surface)
++                    .unwrap();
+             }
+         }
+     }
